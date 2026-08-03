@@ -6,32 +6,95 @@
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
 
 // ── Monaco finder (injected into TV page) ──
-const FIND_MONACO = `
+// Two traps here, both observed on a live TradingView Desktop session:
+//   1. Closing the Pine Editor leaves a detached 0x0 '.monaco-editor.pine-editor-monaco'
+//      node parked in #overlap-manager-root. It carries no React fiber, and in overlay
+//      mode it precedes the real editor in document order — so a plain querySelector()
+//      picks the corpse and the fiber walk finds nothing.
+//   2. env.editor.getEditors() can return several live instances (5 seen in the wild).
+//      Index 0 is typically a stale hidden one; writing to it "succeeds" while the
+//      visible editor stays empty and "Add to chart" fails on empty source.
+// So: walk every candidate container (visible first) and pick the editor that is
+// actually rendered, preferring the focused one.
+export const FIND_MONACO = `
   (function findMonacoEditor() {
-    var container = document.querySelector('.monaco-editor.pine-editor-monaco');
-    if (!container) return null;
-    var el = container;
-    var fiberKey;
-    for (var i = 0; i < 20; i++) {
-      if (!el) break;
-      fiberKey = Object.keys(el).find(function(k) { return k.startsWith('__reactFiber$'); });
-      if (fiberKey) break;
-      el = el.parentElement;
-    }
-    if (!fiberKey) return null;
-    var current = el[fiberKey];
-    for (var d = 0; d < 15; d++) {
-      if (!current) break;
-      if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
-        var env = current.memoizedProps.value.monacoEnv;
-        if (env.editor && typeof env.editor.getEditors === 'function') {
-          var editors = env.editor.getEditors();
-          if (editors.length > 0) return { editor: editors[0], env: env };
-        }
+    var containers = Array.prototype.slice.call(
+      document.querySelectorAll('.monaco-editor.pine-editor-monaco')
+    );
+    if (containers.length === 0) return null;
+    containers.sort(function(a, b) {
+      return (a.offsetParent === null ? 1 : 0) - (b.offsetParent === null ? 1 : 0);
+    });
+
+    function pickRendered(editors) {
+      var visible = [];
+      for (var i = 0; i < editors.length; i++) {
+        var node = null;
+        try {
+          node = typeof editors[i].getDomNode === 'function' ? editors[i].getDomNode() : null;
+        } catch (e) { node = null; }
+        if (node && node.offsetParent !== null) visible.push(editors[i]);
       }
-      current = current.return;
+      for (var j = 0; j < visible.length; j++) {
+        try {
+          if (typeof visible[j].hasTextFocus === 'function' && visible[j].hasTextFocus()) return visible[j];
+        } catch (e) { /* disposed editor — skip */ }
+      }
+      return visible[0] || editors[0];
+    }
+
+    for (var c = 0; c < containers.length; c++) {
+      var el = containers[c];
+      var fiberKey = null;
+      for (var i = 0; i < 20 && el; i++) {
+        fiberKey = Object.keys(el).find(function(k) { return k.startsWith('__reactFiber$'); });
+        if (fiberKey) break;
+        el = el.parentElement;
+      }
+      if (!fiberKey) continue;
+      var current = el[fiberKey];
+      for (var d = 0; d < 15 && current; d++) {
+        if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
+          var env = current.memoizedProps.value.monacoEnv;
+          if (env.editor && typeof env.editor.getEditors === 'function') {
+            var editors = env.editor.getEditors();
+            if (editors.length > 0) return { editor: pickRendered(editors), env: env };
+          }
+        }
+        current = current.return;
+      }
     }
     return null;
+  })()
+`;
+
+// Explains *why* FIND_MONACO came back null, so the error tells the user something useful.
+const DIAGNOSE_PINE_EDITOR = `
+  (function diagnosePineEditor() {
+    var containers = Array.prototype.slice.call(
+      document.querySelectorAll('.monaco-editor.pine-editor-monaco')
+    );
+    var visible = 0;
+    var overlay = 0;
+    var fiberReachable = false;
+    for (var c = 0; c < containers.length; c++) {
+      if (containers[c].offsetParent !== null) visible++;
+      if (containers[c].closest('#overlap-manager-root')) overlay++;
+      var el = containers[c];
+      for (var i = 0; i < 20 && el; i++) {
+        if (Object.keys(el).some(function(k) { return k.startsWith('__reactFiber$'); })) {
+          fiberReachable = true;
+          break;
+        }
+        el = el.parentElement;
+      }
+    }
+    return {
+      containers: containers.length,
+      visible: visible,
+      overlay_only: containers.length > 0 && overlay === containers.length,
+      fiber_reachable: fiberReachable
+    };
   })()
 `;
 
@@ -71,6 +134,36 @@ export async function ensurePineEditorOpen() {
     if (ready) return true;
   }
   return false;
+}
+
+/**
+ * Same as ensurePineEditorOpen(), but throws an error that says what actually went
+ * wrong instead of a bare "Could not open Pine Editor."
+ */
+export async function requirePineEditor() {
+  if (await ensurePineEditorOpen()) return true;
+
+  let d = null;
+  try {
+    d = await evaluate(DIAGNOSE_PINE_EDITOR);
+  } catch { /* diagnosis is best-effort */ }
+
+  let reason;
+  if (!d || d.containers === 0) {
+    reason = 'The Pine Editor panel is not open — no Pine Monaco container exists in the DOM. '
+      + 'Open it from the toolbar ("Pine" button) and retry.';
+  } else if (d.overlay_only && !d.fiber_reachable) {
+    reason = 'The Pine Editor is rendered as a floating overlay inside #overlap-manager-root and its '
+      + 'React fiber tree is unreachable. Click the pin button in the Pine Editor header '
+      + '("Move overlay to split-view" / "Overlay in Split-View versetzen") to re-dock the panel, then retry.';
+  } else if (!d.fiber_reachable) {
+    reason = `Found ${d.containers} Pine Monaco container(s) (${d.visible} visible) but none exposed a `
+      + 'React fiber — TradingView internals may have changed.';
+  } else {
+    reason = `Found ${d.containers} Pine Monaco container(s) (${d.visible} visible) with a reachable React `
+      + 'fiber, but no monacoEnv on it — TradingView internals may have changed.';
+  }
+  throw new Error(`Could not open Pine Editor. ${reason}`);
 }
 
 // ── Pure / offline functions ──
@@ -245,8 +338,7 @@ export async function check({ source }) {
 // ── Functions requiring TradingView connection ──
 
 export async function getSource() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor or Monaco not found in React fiber tree.');
+  await requirePineEditor();
 
   const source = await evaluate(`
     (function() {
@@ -264,8 +356,7 @@ export async function getSource() {
 }
 
 export async function setSource({ source }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const escaped = JSON.stringify(source);
   const set = await evaluate(`
@@ -282,8 +373,7 @@ export async function setSource({ source }) {
 }
 
 export async function compile() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const clicked = await evaluate(`
     (function() {
@@ -320,8 +410,7 @@ export async function compile() {
 }
 
 export async function getErrors() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const errors = await evaluate(`
     (function() {
@@ -345,8 +434,7 @@ export async function getErrors() {
 }
 
 export async function save() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const c = await getClient();
   await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
@@ -377,8 +465,7 @@ export async function save() {
 }
 
 export async function getConsole() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const entries = await evaluate(`
     (function() {
@@ -427,8 +514,7 @@ export async function getConsole() {
 }
 
 export async function smartCompile() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const studiesBefore = await evaluate(`
     (function() {
@@ -506,8 +592,7 @@ export async function smartCompile() {
 }
 
 export async function newScript({ type }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const typeMap = { indicator: 'indicator', strategy: 'strategy', library: 'library' };
   const templates = {
@@ -535,8 +620,7 @@ export async function newScript({ type }) {
 }
 
 export async function openScript({ name }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+  await requirePineEditor();
 
   const escapedName = JSON.stringify(name.toLowerCase());
 

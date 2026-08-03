@@ -22,6 +22,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import CDP from 'chrome-remote-interface';
+import { FIND_MONACO } from '../src/core/pine.js';
 
 let client;
 let Runtime;
@@ -667,7 +668,7 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
 
     before(async () => {
       // Check if editor is already open
-      editorWasOpen = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
+      editorWasOpen = await evaluate(`(${FIND_MONACO}) !== null`);
     });
 
     after(async () => {
@@ -679,7 +680,7 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     });
 
     async function ensureEditor() {
-      const already = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
+      const already = await evaluate(`(${FIND_MONACO}) !== null`);
       if (already) return true;
       await evaluate(`
         (function() {
@@ -690,40 +691,14 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
       `);
       for (let i = 0; i < 50; i++) {
         await sleep(200);
-        const ready = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
+        const ready = await evaluate(`(${FIND_MONACO}) !== null`);
         if (ready) return true;
       }
       return false;
     }
 
-    const FIND_MONACO = `
-      (function findMonacoEditor() {
-        var container = document.querySelector('.monaco-editor.pine-editor-monaco');
-        if (!container) return null;
-        var el = container;
-        var fiberKey;
-        for (var i = 0; i < 20; i++) {
-          if (!el) break;
-          fiberKey = Object.keys(el).find(function(k) { return k.startsWith('__reactFiber$'); });
-          if (fiberKey) break;
-          el = el.parentElement;
-        }
-        if (!fiberKey) return null;
-        var current = el[fiberKey];
-        for (var d = 0; d < 15; d++) {
-          if (!current) break;
-          if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
-            var env = current.memoizedProps.value.monacoEnv;
-            if (env.editor && typeof env.editor.getEditors === 'function') {
-              var editors = env.editor.getEditors();
-              if (editors.length > 0) return { editor: editors[0], env: env };
-            }
-          }
-          current = current.return;
-        }
-        return null;
-      })()
-    `;
+    // Use the shipped finder rather than a copy — a stale duplicate here would test
+    // logic that no longer matches what the tools actually run.
 
     it('pine_get_source — read editor code', async () => {
       const ready = await ensureEditor();
@@ -1042,7 +1017,7 @@ val = array.get(a, 5)`;
       // Open
       await evaluate(`${BOTTOM_BAR}.showWidget('pine-editor')`);
       await sleep(500);
-      const isOpen = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
+      const isOpen = await evaluate(`(${FIND_MONACO}) !== null`);
 
       // Close
       await evaluate(CLOSE_BOTTOM('pine-editor'));
